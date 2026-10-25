@@ -1,34 +1,77 @@
+"""
+Core library for the SPO portfolio project.
+
+Contents
+--------
+FinancialDataset   : rolling-window dataset (alignment fixed in Phase 0)
+PortfolioNet       : LSTM policy network (features -> long-only weights)
+spo_sharpe_loss    : differentiable negative Sharpe with turnover costs,
+                     correct across mini-batch boundaries (Phase 0)
+split_sample_ranges: chronological train/val/test sample ranges
+evaluate_sequence  : run a model over a contiguous slice, return gross/net returns
+"""
+
 import torch
 import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader
-import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
+from torch.utils.data import Dataset
 
 
+# ==========================================
+# 1. DATASET
+# ==========================================
 class FinancialDataset(Dataset):
+    """
+    X: Tensor (time, features_total)   -- features known at the close of row t
+    y: Tensor (time, num_assets)       -- y[t] = simple return from close t to close t+1
+
+    Sample i uses rows i .. i+seq_len-1 as the input window. The window's last
+    row is t = i + seq_len - 1, so the matching target is y[t]:
+    the NEXT-day return after the last observed row.
+
+    (Phase 0 fix: the original code used y[i + seq_len], i.e. the return one
+    day LATER than the day after the window, skipping a day.)
+    """
+
     def __init__(self, X, y, num_assets, seq_len=20):
-        """
-        X: Tensor (time, features_total)
-        y: Tensor (time, num_assets)
-        """
         self.seq_len = seq_len
         self.num_assets = num_assets
         self.feats_per_asset = X.shape[1] // num_assets
 
-        # (time, features_total) → (time, assets, features)
+        # (time, features_total) -> (time, assets, features)
         self.X = X.reshape(-1, num_assets, self.feats_per_asset)
         self.y = y
 
     def __len__(self):
-        return len(self.X) - self.seq_len
+        return len(self.X) - self.seq_len + 1
 
     def __getitem__(self, idx):
-        X_seq = self.X[idx : idx + self.seq_len]   # (T, A, F)
-        y_next = self.y[idx + self.seq_len]        # (A)
-
+        X_seq = self.X[idx: idx + self.seq_len]      # (T, A, F)
+        y_next = self.y[idx + self.seq_len - 1]      # (A,)  next-day return
         return X_seq, y_next
+
+    def target_row(self, idx):
+        """Row index t of the feature window's last day for sample idx."""
+        return idx + self.seq_len - 1
+
+
+def split_sample_ranges(n_rows, seq_len, train_end, val_end):
+    """
+    Convert row-based split points into sample-index ranges.
+
+    train_end / val_end are row indices: a sample whose window ends at row t
+    belongs to train if t < train_end, val if train_end <= t < val_end,
+    test if t >= val_end. Windows may look back into earlier splits' rows
+    (that is only past information), but targets never cross a boundary.
+    """
+    n_samples = n_rows - seq_len + 1
+    a = train_end - seq_len + 1
+    b = val_end - seq_len + 1
+    return {
+        "train": range(0, a),
+        "val": range(a, b),
+        "test": range(b, n_samples),
+    }
+
 
 # ==========================================
 # 2. THE MODEL (The Policy Network)
@@ -38,11 +81,13 @@ class PortfolioNet(nn.Module):
         super().__init__()
 
         self.num_assets = num_assets
+        self.num_features = num_features
+        self.hidden_size = hidden_size
 
         self.lstm = nn.LSTM(
             input_size=num_assets * num_features,
             hidden_size=hidden_size,
-            batch_first=True
+            batch_first=True,
         )
 
         self.fc = nn.Linear(hidden_size, num_assets)
@@ -51,138 +96,92 @@ class PortfolioNet(nn.Module):
     def forward(self, x):
         # x: (Batch, Time, Assets, Features)
         B, T, A, F = x.shape
+        x = x.reshape(B, T, A * F)
 
-        # Flatten assets + features
-        x = x.view(B, T, A * F)
-
-        # LSTM over time
         out, _ = self.lstm(x)
+        out = out[:, -1, :]            # last timestep -> (Batch, Hidden)
 
-        # Last timestep
-        out = out[:, -1, :]   # (Batch, Hidden)
+        scores = self.fc(out)          # (Batch, Assets)
+        return self.softmax(scores)
 
-        scores = self.fc(out) # (Batch, Assets)
-        weights = self.softmax(scores)
 
-        return weights
 # ==========================================
-# 3. CUSTOM LOSS FUNCTION (The "SPO" Core)
+# 3. LOSS (The "SPO" core)
 # ==========================================
-def spo_sharpe_loss(weights, future_returns, prev_weights=None, cost_bps=0.0005):
+def turnover_from_weights(weights, prev_weight=None):
     """
-    Differentiable Negative Sharpe Ratio with Transaction Costs.
+    Per-step L1 turnover for a CONTIGUOUS sequence of weights (T, A).
+
+    Row t is compared with row t-1 *inside the sequence*. Row 0 is compared
+    with `prev_weight` (A,) -- the last weight of the previous batch -- or has
+    zero turnover if `prev_weight` is None.
     """
-    # 1. Portfolio Return: dot(w, r)
-    # Sum across assets (dim=1)
-    port_ret = torch.sum(weights * future_returns, dim=1)
-    
-    # 2. Transaction Costs (Turnover Penalty)
-    # If this is the first batch, assume no previous weights (0 cost)
-    if prev_weights is None:
-        transaction_cost = 0.0
+    if prev_weight is None:
+        first_prev = weights[:1]
     else:
-        # Turnover = Sum(|w_t - w_{t-1}|)
-        turnover = torch.sum(torch.abs(weights - prev_weights), dim=1)
-        transaction_cost = turnover * cost_bps
-        
-    net_ret = port_ret - transaction_cost
-    
-    # 3. Sharpe Ratio (Mean / Std) across the BATCH
-    # We add 1e-6 to sigma to prevent DivisionByZero errors
+        first_prev = prev_weight.reshape(1, -1)
+    w_prev = torch.cat([first_prev, weights[:-1]], dim=0)
+    return torch.sum(torch.abs(weights - w_prev), dim=1)
+
+
+def spo_sharpe_loss(weights, future_returns, prev_weight=None, cost_rate=0.0005):
+    """
+    Differentiable negative Sharpe ratio with transaction costs.
+
+    weights        : (T, A) weights for T CONSECUTIVE days
+    future_returns : (T, A) realised next-day simple returns
+    prev_weight    : (A,) detached last weight of the previous batch (optional)
+    cost_rate      : cost per unit of L1 turnover (0.0005 = 5 bps of traded notional)
+
+    Phase 0 fix: turnover is computed between consecutive rows within the
+    batch, and the first row is linked to the previous batch's last weight,
+    so there are no artificial discontinuities at batch boundaries.
+    """
+    port_ret = torch.sum(weights * future_returns, dim=1)
+    turnover = turnover_from_weights(weights, prev_weight)
+    net_ret = port_ret - cost_rate * turnover
+
     expected_ret = torch.mean(net_ret)
     volatility = torch.std(net_ret)
-    
     sharpe = expected_ret / (volatility + 1e-6)
-    
-    # 4. Negate because Optimizer minimizes Loss
+
     return -sharpe
 
-# ==========================================
-# 4. MAIN EXECUTION
-# ==========================================
-# if __name__ == "__main__":
-#     # --- A. Setup Data ---
 
-#     # Create Datasets
-#     train_ds = FinancialDataset(X_train, y_train, num_assets=10)
-#     test_ds = FinancialDataset(X_test, y_test, num_assets=10)
-    
-#     # Loaders (Shuffle=False is safer for financial time series debugging)
-#     train_loader = DataLoader(train_ds, batch_size=64, shuffle=False)
-#     test_loader = DataLoader(test_ds, batch_size=64, shuffle=False)
-    
-#     # --- B. Initialize Model ---
-#     model = PortfolioNet(num_features=X_train.shape[1]//10)
-#     optimizer = optim.Adam(model.parameters(), lr=0.001)
-    
-#     # --- C. Training Loop ---
-#     print("\nStarting Training...")
-#     epochs = 20
-#     train_losses = []
-    
-#     for epoch in range(epochs):
-#         epoch_loss = 0
-#         prev_batch_weights = None # Reset for new epoch
-        
-#         for X_batch, y_batch in train_loader:
-#             optimizer.zero_grad()
-            
-#             # Forward Pass: Get Weights
-#             curr_weights = model(X_batch)
-            
-#             # Compute Loss
-#             # Note: For simplicity in this demo, we handle prev_weights lightly.
-#             # In production, you'd carefully track the last weight of the previous batch.
-#             loss = spo_sharpe_loss(curr_weights, y_batch, prev_batch_weights)
-            
-#             # Backward Pass
-#             loss.backward()
-#             optimizer.step()
-            
-#             # Detach weights to use as 'prev' for next step without keeping graph
-#             prev_batch_weights = curr_weights.detach()
-#             epoch_loss += loss.item()
-            
-#         avg_loss = epoch_loss / len(train_loader)
-#         train_losses.append(avg_loss)
-#         if (epoch+1) % 5 == 0:
-#             print(f"Epoch {epoch+1}/{epochs} | Negative Sharpe: {avg_loss:.4f}")
+# ==========================================
+# 4. EVALUATION HELPER
+# ==========================================
+@torch.no_grad()
+def evaluate_sequence(model, dataset, sample_range, device, cost_rate=0.0005,
+                      init_weight=None, batch_size=256):
+    """
+    Run the model over a contiguous range of samples and return numpy arrays:
+    weights (T, A), asset returns (T, A), gross returns (T,), net returns (T,),
+    turnover (T,). Turnover is computed over the FULL sequence (no batch seams).
+    """
+    model.eval()
+    idxs = list(sample_range)
+    w_list, r_list = [], []
+    for start in range(0, len(idxs), batch_size):
+        chunk = idxs[start: start + batch_size]
+        xb = torch.stack([dataset[i][0] for i in chunk]).to(device)
+        yb = torch.stack([dataset[i][1] for i in chunk])
+        w_list.append(model(xb).cpu())
+        r_list.append(yb)
 
-#     # --- D. Evaluation (Equity Curve) ---
-#     print("\nEvaluating on Test Data...")
-#     model.eval()
-#     portfolio_values = [1.0] # Start with $1
-#     spy_values = [1.0]
-    
-#     with torch.no_grad():
-#         # Iterate through test set day-by-day or batch-by-batch
-#         # We process full test set at once for easier plotting
-#         X_test_tensor = test_ds.X
-#         y_test_tensor = test_ds.y
-        
-#         # Get Predictions
-#         test_weights = model(X_test_tensor)
-        
-#         # Calculate Returns
-#         # (N, Assets) * (N, Assets) -> Sum(dim=1) -> (N,)
-#         port_daily_ret = torch.sum(test_weights * y_test_tensor, dim=1).numpy()
-        
-#         # Calculate Cumulative Return
-#         equity_curve = np.cumprod(1 + port_daily_ret)
-        
-#         # Benchmark (Equal Weight)
-#         bench_daily_ret = torch.mean(y_test_tensor, dim=1).numpy()
-#         bench_curve = np.cumprod(1 + bench_daily_ret)
-        
-#     # Plotting
-#     plt.figure(figsize=(10,5))
-#     plt.plot(equity_curve, label='SPO Model', color='green', linewidth=2)
-#     plt.plot(bench_curve, label='Equal Weight Benchmark', color='gray', linestyle='--')
-#     plt.title(f"SPO Strategy vs Benchmark (Sharpe: {-train_losses[-1]:.2f})")
-#     plt.ylabel("Normalized Portfolio Value")
-#     plt.xlabel("Trading Days")
-#     plt.legend()
-#     plt.grid(True, alpha=0.3)
-#     plt.show()
-    
-#     print("Done. Copy this logic to your resume!")
+    weights = torch.cat(w_list)
+    asset_ret = torch.cat(r_list)
+    if init_weight is None:
+        init_weight = torch.full((weights.shape[1],), 1.0 / weights.shape[1])
+
+    gross = torch.sum(weights * asset_ret, dim=1)
+    turnover = turnover_from_weights(weights, init_weight)
+    net = gross - cost_rate * turnover
+
+    return {
+        "weights": weights.numpy(),
+        "asset_returns": asset_ret.numpy(),
+        "gross_returns": gross.numpy(),
+        "net_returns": net.numpy(),
+        "turnover": turnover.numpy(),
+    }

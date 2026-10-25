@@ -1,154 +1,195 @@
 # ============================
 # SPO LSTM Training Script
 # ============================
+# Phase 0 version: aligned targets, train-only scaler (see prepro.py),
+# train/val/test split, transaction costs in the loss with the previous
+# batch's last weight carried across batch boundaries, best-on-validation
+# model selection, seeded, and a net-of-cost backtest.
+#
+# Usage:
+#   python main.py                      # 5 bps cost, tag "v1"
+#   python main.py --cost-bps 10 --tag fee10
+
+import argparse
+import random
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import DataLoader, Subset
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from models import*
 
-# ----------------------------
-# 1. Device (CPU / GPU)
-# ----------------------------
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+from models import (FinancialDataset, PortfolioNet, spo_sharpe_loss,
+                    split_sample_ranges, evaluate_sequence)
+from metrics import equity_curve, summarize, format_row, HEADER
 
-# ----------------------------
-# 2. Load processed data safely
-#    (PyTorch 2.6+ best practice)
-# ----------------------------
-data = torch.load("data_save/25_spo_data.pt", weights_only=True)
-
-X = data["X"]          # (time, features_total)
-y = data["y"]          # (time, assets)
-dates = data["dates"]
-tickers = data["tickers"]
-
-num_assets = len(tickers)
-num_features = X.shape[1] // num_assets
-
-
-
-# ----------------------------
-# 3. Create dataset FIRST,
-#    then split (prevents leakage)
-# ----------------------------
+DATA_PATH = "data_save/spo_data_v1.pt"
 SEQ_LEN = 20
-dataset = FinancialDataset(X, y, num_assets, seq_len=SEQ_LEN)
-
-split_idx = int(0.8 * len(dataset))
-
-train_ds = torch.utils.data.Subset(dataset, range(0, split_idx))
-test_ds  = torch.utils.data.Subset(dataset, range(split_idx, len(dataset)))
-
-train_loader = DataLoader(train_ds, batch_size=64, shuffle=False)
-test_loader  = DataLoader(test_ds, batch_size=64, shuffle=False)
+BATCH_SIZE = 64
+HIDDEN_SIZE = 64
+LR = 1e-3
 
 
-model = PortfolioNet(
-    num_assets=num_assets,
-    num_features=num_features
-).to(device)
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
 
-optimizer = optim.Adam(model.parameters(), lr=1e-3)
 
-# ----------------------------
-# 4. Training Loop
-# ----------------------------
-epochs = 25
-train_losses = []
+def val_sharpe(model, dataset, rng, device, cost_rate):
+    """Net daily Sharpe over a contiguous range (higher is better)."""
+    out = evaluate_sequence(model, dataset, rng, device, cost_rate)
+    r = out["net_returns"]
+    return float(r.mean() / (r.std(ddof=1) + 1e-6))
 
-print("\nStarting Training...\n")
-all_weights = []
-for epoch in range(epochs):
-    model.train()
-    epoch_loss = 0.0
 
-    for X_seq, y_next in train_loader:
-        X_seq = X_seq.to(device)
-        y_next = y_next.to(device)
+def main(args):
+    set_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    cost_rate = args.cost_bps / 10_000.0
 
-        optimizer.zero_grad()
+    # ----------------------------
+    # 1. Load data
+    # ----------------------------
+    data = torch.load(DATA_PATH, weights_only=True)
+    X, y = data["X"], data["y"]
+    tickers = data["tickers"]
+    target_dates = data["target_dates"]
+    train_end, val_end = data["train_end"], data["val_end"]
 
-        weights = model(X_seq)
-        
-        loss = spo_sharpe_loss(weights, y_next)
+    num_assets = len(tickers)
+    num_features = X.shape[1] // num_assets
 
-        loss.backward()
-        optimizer.step()
+    dataset = FinancialDataset(X, y, num_assets, seq_len=SEQ_LEN)
+    ranges = split_sample_ranges(len(X), SEQ_LEN, train_end, val_end)
 
-        epoch_loss += loss.item()
+    train_ds = Subset(dataset, ranges["train"])
+    # drop_last: a final batch of 1 sample would make std() undefined
+    train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=False, drop_last=True)
 
-    avg_loss = epoch_loss / len(train_loader)
-    train_losses.append(avg_loss)
+    print(f"Samples  train={len(ranges['train'])}  val={len(ranges['val'])}  test={len(ranges['test'])}")
+    print(f"Test period: {target_dates[dataset.target_row(ranges['test'][0])]} -> "
+          f"{target_dates[dataset.target_row(ranges['test'][-1])]}")
 
-    if (epoch + 1) % 5 == 0:
-        print(f"Epoch {epoch+1}/{epochs} | Negative Sharpe: {avg_loss:.4f}")
+    model = PortfolioNet(num_assets, num_features, hidden_size=HIDDEN_SIZE).to(device)
+    optimizer = optim.Adam(model.parameters(), lr=LR)
 
-# ----------------------------
-# 5. Evaluation / Backtest
-# ----------------------------
-model.eval()
+    # ----------------------------
+    # 2. Training (contiguous batches, turnover carried across batches)
+    # ----------------------------
+    best_val, best_state, best_epoch = -np.inf, None, -1
+    train_losses, val_scores = [], []
+    equal_w = torch.full((num_assets,), 1.0 / num_assets, device=device)
 
-portfolio_returns = []
-benchmark_returns = []
+    print("\nStarting Training...\n")
+    for epoch in range(args.epochs):
+        model.train()
+        epoch_loss = 0.0
+        prev_weight = equal_w            # portfolio starts equal-weight each epoch
 
-with torch.no_grad():
-    for X_seq, y_next in test_loader:
-        X_seq = X_seq.to(device)
-        y_next = y_next.to(device)
+        for X_seq, y_next in train_loader:
+            X_seq, y_next = X_seq.to(device), y_next.to(device)
 
-        weights = model(X_seq)
-        all_weights.append(weights.cpu())
-        # Portfolio daily return
-        port_ret = torch.sum(weights * y_next, dim=1)
-        portfolio_returns.append(port_ret.cpu())
+            optimizer.zero_grad()
+            weights = model(X_seq)
+            loss = spo_sharpe_loss(weights, y_next, prev_weight, cost_rate)
+            loss.backward()
+            optimizer.step()
 
-        # Equal-weight benchmark
-        bench_ret = torch.mean(y_next, dim=1)
-        benchmark_returns.append(bench_ret.cpu())
+            prev_weight = weights[-1].detach()     # true predecessor for next batch
+            epoch_loss += loss.item()
 
-portfolio_returns = torch.cat(portfolio_returns).numpy()
-benchmark_returns = torch.cat(benchmark_returns).numpy()
-all_weights = torch.cat(all_weights).numpy()
+        avg_loss = epoch_loss / len(train_loader)
+        v = val_sharpe(model, dataset, ranges["val"], device, cost_rate)
+        train_losses.append(avg_loss)
+        val_scores.append(v)
 
-equity_curve = np.cumprod(1 + portfolio_returns)
-bench_curve  = np.cumprod(1 + benchmark_returns)
+        if v > best_val:
+            best_val, best_epoch = v, epoch + 1
+            best_state = {k: t.detach().cpu().clone() for k, t in model.state_dict().items()}
 
-# ----------------------------
-# 6. Saving the Model and Results for plotting
-# ----------------------------
-results = {
-    "portfolio_returns": portfolio_returns,
-    "benchmark_returns": benchmark_returns,
-    "weights": all_weights,
-    "tickers": tickers
-}
+        if (epoch + 1) % 5 == 0 or epoch == 0:
+            print(f"Epoch {epoch + 1:>2}/{args.epochs} | train neg-Sharpe: {avg_loss:.4f} "
+                  f"| val daily Sharpe: {v:.4f}")
 
-torch.save(results, "Results/test_outputs.pt")
-checkpoint = {
-    "model_state_dict": model.state_dict(),
-    "num_assets": len(tickers),
-    "optimizer_state_dict": optimizer.state_dict(),
-    "num_features": X.shape[1] // len(tickers),
-    "seq_len": 20,
-    "tickers": tickers
-}
+    model.load_state_dict(best_state)
+    print(f"\nBest validation epoch: {best_epoch} (val daily Sharpe {best_val:.4f})")
 
-torch.save(checkpoint, "Trained_Models/spo_portfolio_model2.pt")
-print("Model saved in Trained_Models Folder")
-# ----------------------------
-# 7. Plot results
-# ----------------------------
-plt.figure(figsize=(10, 5))
-plt.plot(equity_curve, label="SPO LSTM Strategy", linewidth=2)
-plt.plot(bench_curve, label="Equal Weight Benchmark", linestyle="--")
-plt.title("SPO LSTM Portfolio vs Benchmark")
-plt.xlabel("Trading Days")
-plt.ylabel("Normalized Portfolio Value")
-plt.legend()
-plt.grid(alpha=0.3)
-plt.savefig("Graphs/spo_vs_benchmark.png", dpi=300, bbox_inches="tight")
-plt.show()
+    # ----------------------------
+    # 3. Backtest on the untouched test set (contiguous, net of costs)
+    # ----------------------------
+    test = evaluate_sequence(model, dataset, ranges["test"], device, cost_rate)
+    test_dates = [target_dates[dataset.target_row(i)] for i in ranges["test"]]
+
+    spy_ret = data["spy_y"][[dataset.target_row(i) for i in ranges["test"]]].numpy()
+    ew_ret = test["asset_returns"].mean(axis=1)
+
+    print("\n" + HEADER)
+    print(format_row(f"SPO (gross)", summarize(test["gross_returns"], test["turnover"])))
+    print(format_row(f"SPO (net {args.cost_bps:g} bps)", summarize(test["net_returns"], test["turnover"])))
+    print(format_row("Equal weight (daily rebal.)", summarize(ew_ret)))
+    print(format_row("SPY buy & hold", summarize(spy_ret)))
+
+    # ----------------------------
+    # 4. Save results + checkpoint (everything needed for later phases)
+    # ----------------------------
+    results = {
+        "dates": test_dates,
+        "tickers": tickers,
+        "weights": test["weights"],
+        "asset_returns": test["asset_returns"],
+        "gross_returns": test["gross_returns"],
+        "net_returns": test["net_returns"],
+        "turnover": test["turnover"],
+        "benchmark_returns": ew_ret,
+        "spy_returns": spy_ret,
+        "cost_rate": cost_rate,
+    }
+    torch.save(results, f"Results/test_outputs_{args.tag}.pt")
+
+    checkpoint = {
+        "model_state_dict": best_state,
+        "num_assets": num_assets,
+        "num_features": num_features,
+        "hidden_size": HIDDEN_SIZE,
+        "seq_len": SEQ_LEN,
+        "tickers": tickers,
+        "feature_names": data["feature_names"],
+        "scaler_mean": data["scaler_mean"],
+        "scaler_scale": data["scaler_scale"],
+        "train_end_date": data["dates"][train_end - 1],
+        "val_end_date": data["dates"][val_end - 1],
+        "cost_rate": cost_rate,
+        "seed": args.seed,
+        "best_epoch": best_epoch,
+        "epochs": args.epochs,
+    }
+    torch.save(checkpoint, f"Trained_Models/spo_portfolio_model_{args.tag}.pt")
+    print(f"\nSaved Results/test_outputs_{args.tag}.pt and Trained_Models/spo_portfolio_model_{args.tag}.pt")
+
+    # ----------------------------
+    # 5. Plot
+    # ----------------------------
+    plt.figure(figsize=(10, 5))
+    plt.plot(equity_curve(test["net_returns"]), label=f"SPO LSTM (net {args.cost_bps:g} bps)", linewidth=2)
+    plt.plot(equity_curve(ew_ret), label="Equal Weight", linestyle="--")
+    plt.plot(equity_curve(spy_ret), label="SPY", linestyle=":")
+    plt.title("Out-of-sample test period")
+    plt.xlabel("Trading Days")
+    plt.ylabel("Normalized Portfolio Value")
+    plt.legend()
+    plt.grid(alpha=0.3)
+    plt.savefig(f"Graphs/spo_vs_benchmark_{args.tag}.png", dpi=300, bbox_inches="tight")
+    plt.close()
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--cost-bps", type=float, default=5.0, help="cost per unit L1 turnover, in bps")
+    p.add_argument("--epochs", type=int, default=25)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--tag", type=str, default="v1")
+    main(p.parse_args())
