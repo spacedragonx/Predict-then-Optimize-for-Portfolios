@@ -1,0 +1,16 @@
+*.env
+env/
+.gitignore
+
+data_parquet/
+data_cleaned/
+__pycache__/
+.ipynb_checkpoints/
+.pytest_cache/
+
+# Generated artifacts (large binaries — reproduce with prepro.py + main.py)
+data_save/*.pt
+Results/*.pt
+Trained_Models/*.pt
+
+exlcude.py
