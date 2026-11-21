@@ -1,0 +1,121 @@
+"""
+app_data.py  –  Artifact loader and re-costing engine for the Streamlit dashboard.
+
+Dependencies: pandas and numpy only (NO torch/PyTorch).
+"""
+
+import json
+from pathlib import Path
+from typing import Dict, List, Optional, Union
+import numpy as np
+import pandas as pd
+
+
+def recost(
+    weights_df: pd.DataFrame,
+    asset_returns_df: pd.DataFrame,
+    fee_bps: float,
+    init_weights: Optional[Union[np.ndarray, pd.Series, List[float]]] = None,
+) -> pd.DataFrame:
+    """
+    Re-cost a given strategy's daily weights against realized asset returns.
+
+    Parameters
+    ----------
+    weights_df : pd.DataFrame
+        (T, A) weights dataframe indexed by date, columns = tickers.
+    asset_returns_df : pd.DataFrame
+        (T, A) simple returns dataframe indexed by date, columns = tickers.
+    fee_bps : float
+        Transaction fee in basis points (e.g. 5.0 for 5 bps).
+    init_weights : array-like, optional
+        Weight vector before day 0. If None, defaults to equal weights (1/A).
+
+    Returns
+    -------
+    pd.DataFrame
+        Index: matching weights_df index (date).
+        Columns: ['gross', 'net', 'turnover'].
+    """
+    # Align dates and tickers
+    common_idx = weights_df.index.intersection(asset_returns_df.index)
+    if len(common_idx) != len(weights_df):
+        raise ValueError("Dates in weights_df and asset_returns_df do not match exactly.")
+
+    w = weights_df.loc[common_idx].to_numpy(dtype=np.float64)
+    r = asset_returns_df.loc[common_idx, weights_df.columns].to_numpy(dtype=np.float64)
+
+    num_assets = w.shape[1]
+    if init_weights is None:
+        w0 = np.full((1, num_assets), 1.0 / num_assets, dtype=np.float64)
+    else:
+        w0 = np.asarray(init_weights, dtype=np.float64).reshape(1, -1)
+
+    # w_prev: row 0 is init_weights, row t is w[t-1]
+    w_prev = np.vstack([w0, w[:-1]])
+    turnover = np.sum(np.abs(w - w_prev), axis=1)
+
+    gross = np.sum(w * r, axis=1)
+    cost_rate = float(fee_bps) / 10_000.0
+    net = gross - cost_rate * turnover
+
+    return pd.DataFrame(
+        {"gross": gross, "net": net, "turnover": turnover},
+        index=weights_df.index,
+    )
+
+
+def load_artifacts(artifacts_dir: Union[str, Path] = "artifacts") -> Dict:
+    """
+    Load all precomputed artifacts from artifacts_dir without importing torch.
+
+    Returns
+    -------
+    dict
+        meta: dict from meta.json
+        metrics: dict from metrics.json
+        benchmarks: pd.DataFrame from benchmarks.csv
+        asset_returns: pd.DataFrame from asset_returns.csv
+        weights: dict of {fee_bps: pd.DataFrame} from weights_fee{bps}.csv
+        strategies: dict of {fee_bps: pd.DataFrame} from strategy_fee{bps}.csv
+    """
+    path = Path(artifacts_dir)
+    if not path.is_dir():
+        raise FileNotFoundError(f"Artifacts directory not found: {artifacts_dir}")
+
+    with open(path / "meta.json", "r", encoding="utf-8") as f:
+        meta = json.load(f)
+
+    with open(path / "metrics.json", "r", encoding="utf-8") as f:
+        metrics = json.load(f)
+
+    benchmarks = pd.read_csv(path / "benchmarks.csv", index_col=0, parse_dates=True)
+    benchmarks.index = benchmarks.index.strftime("%Y-%m-%d")
+
+    asset_returns = pd.read_csv(path / "asset_returns.csv", index_col=0, parse_dates=True)
+    asset_returns.index = asset_returns.index.strftime("%Y-%m-%d")
+
+    fee_grid = meta.get("fee_grid_bps", [])
+    weights = {}
+    strategies = {}
+
+    for fee in fee_grid:
+        w_path = path / f"weights_fee{fee}.csv"
+        s_path = path / f"strategy_fee{fee}.csv"
+        if w_path.exists():
+            w_df = pd.read_csv(w_path, index_col=0, parse_dates=True)
+            w_df.index = w_df.index.strftime("%Y-%m-%d")
+            weights[fee] = w_df
+        if s_path.exists():
+            s_df = pd.read_csv(s_path, index_col=0, parse_dates=True)
+            s_df.index = s_df.index.strftime("%Y-%m-%d")
+            strategies[fee] = s_df
+
+    return {
+        "meta": meta,
+        "metrics": metrics,
+        "benchmarks": benchmarks,
+        "asset_returns": asset_returns,
+        "weights": weights,
+        "strategies": strategies,
+    }

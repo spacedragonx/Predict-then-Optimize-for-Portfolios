@@ -1,0 +1,74 @@
+{
+  "tickers": [
+    "AAPL",
+    "AMZN",
+    "CSCO",
+    "HD",
+    "IBM",
+    "INTC",
+    "JNJ",
+    "JPM",
+    "KO",
+    "MCD",
+    "MSFT",
+    "ORCL",
+    "PG",
+    "WMT",
+    "XOM"
+  ],
+  "test_start": "2025-01-02",
+  "test_end": "2025-12-31",
+  "train_end_date": "2024-01-03",
+  "val_end_date": "2024-12-30",
+  "seq_len": 20,
+  "hidden_size": 64,
+  "epochs": 25,
+  "seeds": [
+    42
+  ],
+  "fee_grid_bps": [
+    0,
+    5,
+    10,
+    25,
+    50
+  ],
+  "cost_definition": "cost = fee_bps/10000 * L1 turnover per day, charged on traded notional",
+  "return_type": "simple, daily",
+  "data_source_note": "Alpaca daily OHLCV; raw prices not redistributed",
+  "generated_at": "2026-11-21T06:54:59.523952+00:00",
+  "git_commit_hash": "035a73a5bd74d974962937e928db2e8f78526ef4",
+  "torch_version": "2.10.0+cpu",
+  "validation_scores": {
+    "0": {
+      "42": {
+        "best_epoch": 25,
+        "val_score": 0.08712519705295563
+      }
+    },
+    "5": {
+      "42": {
+        "best_epoch": 17,
+        "val_score": 0.07758348435163498
+      }
+    },
+    "10": {
+      "42": {
+        "best_epoch": 3,
+        "val_score": 0.06664963811635971
+      }
+    },
+    "25": {
+      "42": {
+        "best_epoch": 3,
+        "val_score": 0.05850335210561752
+      }
+    },
+    "50": {
+      "42": {
+        "best_epoch": 4,
+        "val_score": 0.050565723329782486
+      }
+    }
+  }
+}
