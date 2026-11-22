@@ -24,6 +24,16 @@ from config import (DATA_PATH, SEQ_LEN, HIDDEN_SIZE, BATCH_SIZE, LR, EPOCHS)
 from main import train_and_evaluate
 from metrics import summarize, format_row, HEADER
 from models import FinancialDataset, split_sample_ranges
+from baselines import (
+    train_return_predictor,
+    ensemble_predictions,
+    two_stage_weights,
+    tune_two_stage,
+    rolling_covariance,
+    min_variance_weights,
+    inverse_vol_weights,
+)
+from scipy.stats import spearmanr
 
 
 def get_git_commit_hash() -> str:
@@ -76,6 +86,8 @@ def parse_args():
                    help="Number of epochs to train each model")
     p.add_argument("--out", default="artifacts",
                    help="Output directory for artifacts")
+    p.add_argument("--baselines", action=argparse.BooleanOptionalAction, default=True,
+                   help="Whether to compute and export Phase 2 baselines")
     return p.parse_args()
 
 
@@ -108,8 +120,16 @@ def main():
     dataset = FinancialDataset(data["X"], data["y"], num_assets, seq_len=SEQ_LEN)
     ranges = split_sample_ranges(len(data["X"]), SEQ_LEN, train_end, val_end)
     test_range = ranges["test"]
+    val_range = ranges["val"]
 
-    test_dates = [target_dates[dataset.target_row(i)] for i in test_range]
+    test_decision_rows = [dataset.target_row(i) for i in test_range]
+    val_decision_rows = [dataset.target_row(i) for i in val_range]
+
+    test_dates = [target_dates[t] for t in test_decision_rows]
+    val_dates = [target_dates[t] for t in val_decision_rows]
+
+    all_returns_np = data["y"].numpy().astype(np.float64)
+
     spy_ret = data["spy_y"][[dataset.target_row(i) for i in test_range]].numpy()
 
     # Asset returns for test period: (T, A) in float64
@@ -216,11 +236,208 @@ def main():
             "net": fee_metrics,
         }
 
-    # 5. Write metrics.json
+    # 5. Baseline computations (Phase 2 Part D)
+    baseline_meta = {}
+    if args.baselines:
+        print("\n" + "=" * 60)
+        print("COMPUTING PHASE 2 BASELINES")
+        print("=" * 60)
+
+        # A. Forecast-Free Baselines (min-variance & inverse-vol)
+        print("  Generating min-variance and inverse-volatility weights...")
+        minvar_weights = []
+        invvol_weights = []
+        minvar_failures = 0
+
+        for t in test_decision_rows:
+            Sigma = rolling_covariance(all_returns_np, t, window=60)
+            w_mv, succ = min_variance_weights(Sigma)
+            if not succ:
+                minvar_failures += 1
+            minvar_weights.append(w_mv)
+
+            w_iv = inverse_vol_weights(all_returns_np, t, window=60)
+            invvol_weights.append(w_iv)
+
+        minvar_weights = np.array(minvar_weights, dtype=np.float64)
+        invvol_weights = np.array(invvol_weights, dtype=np.float64)
+
+        # Normalize to sum to 1.0 exactly
+        minvar_weights = minvar_weights / np.sum(minvar_weights, axis=1, keepdims=True)
+        invvol_weights = invvol_weights / np.sum(invvol_weights, axis=1, keepdims=True)
+
+        w_minvar_df = pd.DataFrame(minvar_weights, index=test_dates, columns=tickers)
+        w_minvar_df.index.name = "date"
+        w_minvar_df.to_csv(out_dir / "weights_minvar.csv", float_format="%.17g")
+
+        w_invvol_df = pd.DataFrame(invvol_weights, index=test_dates, columns=tickers)
+        w_invvol_df.index.name = "date"
+        w_invvol_df.to_csv(out_dir / "weights_invvol.csv", float_format="%.17g")
+
+        strat_minvar = recompute_strategy_from_weights(minvar_weights, asset_returns_np, 5.0)
+        strat_invvol = recompute_strategy_from_weights(invvol_weights, asset_returns_np, 5.0)
+
+        s_minvar_df = pd.DataFrame(strat_minvar, index=test_dates)
+        s_minvar_df.index.name = "date"
+        s_minvar_df.to_csv(out_dir / "strategy_minvar.csv", float_format="%.17g")
+
+        s_invvol_df = pd.DataFrame(strat_invvol, index=test_dates)
+        s_invvol_df.index.name = "date"
+        s_invvol_df.to_csv(out_dir / "strategy_invvol.csv", float_format="%.17g")
+
+        metrics_dict["min_variance"] = summarize(strat_minvar["net"], strat_minvar["turnover"])
+        metrics_dict["inverse_vol"] = summarize(strat_invvol["net"], strat_invvol["turnover"])
+
+        # B. Two-Stage Baselines
+        print("  Training stage-1 ReturnPredictor ensemble (seeds 1, 2, 3, 42)...")
+        b_seeds = [1, 2, 3, 42]
+        models_res = {}
+        for s in b_seeds:
+            models_res[s] = train_return_predictor(data, seed=s, epochs=50, patience=10, verbose=False)
+
+        val_pred_ens = ensemble_predictions([models_res[s]["val_pred"] for s in b_seeds])
+        test_pred_ens = ensemble_predictions([models_res[s]["test_pred"] for s in b_seeds])
+
+        # Train-Mean Predictor
+        train_target_rows = [dataset.target_row(i) for i in ranges["train"]]
+        train_mean = all_returns_np[train_target_rows].mean(axis=0)
+        val_pred_tm = np.broadcast_to(train_mean, val_pred_ens.shape)
+        test_pred_tm = np.broadcast_to(train_mean, test_pred_ens.shape)
+
+        # Stage 1 diagnostics
+        def calc_ic_stats(pred_mat, real_mat):
+            with np.errstate(all="ignore"):
+                ics = [spearmanr(pred_mat[k], real_mat[k]).statistic for k in range(len(pred_mat))]
+            v_ics = [ic for ic in ics if not np.isnan(ic)]
+            m_ic = float(np.mean(v_ics)) if v_ics else float("nan")
+            se_ic = float(np.std(v_ics, ddof=1) / np.sqrt(len(v_ics))) if len(v_ics) > 1 else float("nan")
+            t_stat = float(m_ic / se_ic) if se_ic > 1e-12 else float("nan")
+            return m_ic, se_ic, t_stat
+
+        m_ic_ens, se_ic_ens, t_stat_ens = calc_ic_stats(test_pred_ens, asset_returns_np)
+        m_ic_tm, se_ic_tm, t_stat_tm = calc_ic_stats(test_pred_tm, asset_returns_np)
+
+        metrics_dict["stage1_diagnostics"] = {
+            "lstm_ensemble": {
+                "mse": float(np.mean((test_pred_ens - asset_returns_np) ** 2)),
+                "mean_ic": m_ic_ens,
+                "se_ic": se_ic_ens,
+                "t_stat": t_stat_ens,
+                "dir_accuracy": float(np.mean(np.sign(test_pred_ens) == np.sign(asset_returns_np))),
+            },
+            "train_mean": {
+                "mse": float(np.mean((test_pred_tm - asset_returns_np) ** 2)),
+                "mean_ic": m_ic_tm,
+                "se_ic": se_ic_tm,
+                "t_stat": t_stat_tm,
+                "dir_accuracy": float(np.mean(np.sign(test_pred_tm) == np.sign(asset_returns_np))),
+            },
+            "zero": {
+                "mse": float(np.mean(asset_returns_np ** 2)),
+                "mean_ic": "n/a",
+                "se_ic": "n/a",
+                "t_stat": "n/a",
+                "dir_accuracy": "n/a",
+            },
+        }
+
+        # Validation tuning
+        print("  Tuning two-stage hyperparameters on validation set...")
+        val_end_date = data["target_dates"][val_end - 1]
+        val_realized = pd.DataFrame(all_returns_np[val_decision_rows], index=val_dates, columns=tickers)
+
+        gamma_grid = np.logspace(np.log10(0.1), np.log10(1000.0), 10).tolist()
+        max_weight_grid = [None, 0.25]
+        turnover_penalty_grid = [0.0, 0.0005, 0.002, 0.005]
+
+        best_params, tuning_df = tune_two_stage(
+            val_pred=val_pred_ens,
+            all_returns=all_returns_np,
+            val_decision_rows=val_decision_rows,
+            val_realized_returns=val_realized,
+            val_dates=val_dates,
+            tickers=tickers,
+            gamma_grid=gamma_grid,
+            max_weight_grid=max_weight_grid,
+            turnover_penalty_grid=turnover_penalty_grid,
+            fee_bps=5.0,
+            val_end_date=val_end_date,
+            verbose=False,
+        )
+        tuning_df.to_csv(out_dir / "baseline_tuning.csv", index=False, float_format="%.17g")
+
+        # Two-stage naive
+        middle_gamma = gamma_grid[len(gamma_grid) // 2]
+        naive_params = {"gamma": middle_gamma, "max_weight": None, "turnover_penalty": 0.0, "window": 60}
+        w_naive_df, f_naive = two_stage_weights(
+            test_pred_ens, all_returns_np, naive_params, decision_rows=test_decision_rows, dates=test_dates, tickers=tickers
+        )
+        w_naive_np = w_naive_df.to_numpy(dtype=np.float64)
+        w_naive_np = w_naive_np / np.sum(w_naive_np, axis=1, keepdims=True)
+        w_naive_df = pd.DataFrame(w_naive_np, index=test_dates, columns=tickers)
+        w_naive_df.index.name = "date"
+        w_naive_df.to_csv(out_dir / "weights_twostage_naive.csv", float_format="%.17g")
+
+        strat_naive = recompute_strategy_from_weights(w_naive_np, asset_returns_np, 5.0)
+        s_naive_df = pd.DataFrame(strat_naive, index=test_dates)
+        s_naive_df.index.name = "date"
+        s_naive_df.to_csv(out_dir / "strategy_twostage_naive.csv", float_format="%.17g")
+        metrics_dict["twostage_naive"] = summarize(strat_naive["net"], strat_naive["turnover"])
+
+        # Two-stage tuned
+        w_tuned_df, f_tuned = two_stage_weights(
+            test_pred_ens, all_returns_np, best_params, decision_rows=test_decision_rows, dates=test_dates, tickers=tickers
+        )
+        w_tuned_np = w_tuned_df.to_numpy(dtype=np.float64)
+        w_tuned_np = w_tuned_np / np.sum(w_tuned_np, axis=1, keepdims=True)
+        w_tuned_df = pd.DataFrame(w_tuned_np, index=test_dates, columns=tickers)
+        w_tuned_df.index.name = "date"
+        w_tuned_df.to_csv(out_dir / "weights_twostage_tuned.csv", float_format="%.17g")
+
+        strat_tuned = recompute_strategy_from_weights(w_tuned_np, asset_returns_np, 5.0)
+        s_tuned_df = pd.DataFrame(strat_tuned, index=test_dates)
+        s_tuned_df.index.name = "date"
+        s_tuned_df.to_csv(out_dir / "strategy_twostage_tuned.csv", float_format="%.17g")
+        metrics_dict["twostage_tuned"] = summarize(strat_tuned["net"], strat_tuned["turnover"])
+
+        # Two-stage trainmean
+        w_tm_df, f_tm = two_stage_weights(
+            test_pred_tm, all_returns_np, best_params, decision_rows=test_decision_rows, dates=test_dates, tickers=tickers
+        )
+        w_tm_np = w_tm_df.to_numpy(dtype=np.float64)
+        w_tm_np = w_tm_np / np.sum(w_tm_np, axis=1, keepdims=True)
+        w_tm_df = pd.DataFrame(w_tm_np, index=test_dates, columns=tickers)
+        w_tm_df.index.name = "date"
+        w_tm_df.to_csv(out_dir / "weights_twostage_trainmean.csv", float_format="%.17g")
+
+        strat_tm = recompute_strategy_from_weights(w_tm_np, asset_returns_np, 5.0)
+        s_tm_df = pd.DataFrame(strat_tm, index=test_dates)
+        s_tm_df.index.name = "date"
+        s_tm_df.to_csv(out_dir / "strategy_twostage_trainmean.csv", float_format="%.17g")
+        metrics_dict["twostage_trainmean"] = summarize(strat_tm["net"], strat_tm["turnover"])
+
+        baseline_meta = {
+            "baseline_hyperparameters": {
+                "twostage_tuned": best_params,
+                "twostage_naive": naive_params,
+            },
+            "covariance_window": 60,
+            "covariance_shrinkage_method": "Ledoit-Wolf",
+            "solver_failure_counts": {
+                "twostage_naive": f_naive,
+                "twostage_tuned": f_tuned,
+                "twostage_trainmean": f_tm,
+                "min_variance": minvar_failures,
+            },
+            "baseline_seeds": b_seeds,
+            "baseline_reference_fee_bps": 5.0,
+        }
+
+    # 6. Write metrics.json
     with open(out_dir / "metrics.json", "w", encoding="utf-8") as f:
         json.dump(metrics_dict, f, indent=2)
 
-    # 6. Write meta.json
+    # 7. Write meta.json
     meta = {
         "tickers": tickers,
         "test_start": test_dates[0],
@@ -240,23 +457,36 @@ def main():
         "torch_version": torch.__version__,
         "validation_scores": per_fee_val_scores,
     }
+    if baseline_meta:
+        meta.update(baseline_meta)
 
     with open(out_dir / "meta.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
 
     print(f"\nAll artifacts successfully written to: {out_dir}")
 
-    # 7. Print plain summary table
+    # 8. Print plain summary table
     print("\n" + "=" * 80)
-    print("PHASE 1 SUMMARY TABLE (Out-Of-Sample Test Period)")
+    print("SUMMARY TABLE (Out-Of-Sample Test Period @ Reference Fee 5 bps)")
     print("=" * 80)
     print(HEADER)
-    print(format_row("Equal weight (daily rebal.)", metrics_dict["equal_weight"]))
-    print(format_row("SPY buy & hold", metrics_dict["spy"]))
-    print("-" * 80)
+    # SPO fee-trained models
     for fee in fee_grid:
         net_m = strategy_results_for_table[fee]["net"]
         print(format_row(f"SPO trained @ {fee:2} bps (net)", net_m))
+    print("-" * 80)
+    # Baselines (if computed)
+    if "twostage_naive" in metrics_dict:
+        print(format_row("Two-stage naive (net)", metrics_dict["twostage_naive"]))
+    if "twostage_tuned" in metrics_dict:
+        print(format_row("Two-stage tuned (net)", metrics_dict["twostage_tuned"]))
+    if "min_variance" in metrics_dict:
+        print(format_row("Minimum-variance (net)", metrics_dict["min_variance"]))
+    if "inverse_vol" in metrics_dict:
+        print(format_row("Inverse-volatility (net)", metrics_dict["inverse_vol"]))
+    print("-" * 80)
+    print(format_row("Equal weight (daily rebal.)", metrics_dict["equal_weight"]))
+    print(format_row("SPY buy & hold", metrics_dict["spy"]))
     print("=" * 80)
 
 

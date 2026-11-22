@@ -36,8 +36,8 @@
   "cost_definition": "cost = fee_bps/10000 * L1 turnover per day, charged on traded notional",
   "return_type": "simple, daily",
   "data_source_note": "Alpaca daily OHLCV; raw prices not redistributed",
-  "generated_at": "2026-11-21T06:54:59.523952+00:00",
-  "git_commit_hash": "035a73a5bd74d974962937e928db2e8f78526ef4",
+  "generated_at": "2026-11-22T06:27:47.931247+00:00",
+  "git_commit_hash": "34263d72cc32e62467c5c6cb3e710ac4003375db",
   "torch_version": "2.10.0+cpu",
   "validation_scores": {
     "0": {
@@ -70,5 +70,34 @@
         "val_score": 0.050565723329782486
       }
     }
-  }
+  },
+  "baseline_hyperparameters": {
+    "twostage_tuned": {
+      "gamma": 0.01,
+      "max_weight": 0.25,
+      "turnover_penalty": 0.0005,
+      "window": 60
+    },
+    "twostage_naive": {
+      "gamma": 16.68100537200059,
+      "max_weight": null,
+      "turnover_penalty": 0.0,
+      "window": 60
+    }
+  },
+  "covariance_window": 60,
+  "covariance_shrinkage_method": "Ledoit-Wolf",
+  "solver_failure_counts": {
+    "twostage_naive": 0,
+    "twostage_tuned": 0,
+    "twostage_trainmean": 0,
+    "min_variance": 0
+  },
+  "baseline_seeds": [
+    1,
+    2,
+    3,
+    42
+  ],
+  "baseline_reference_fee_bps": 5.0
 }
