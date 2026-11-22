@@ -65,6 +65,34 @@ def recost(
     )
 
 
+class StrategyDict(dict):
+    """
+    Dictionary of strategies/weights that supports both numeric fee lookups (Phase 1)
+    and named strategy lookups (Phase 2 Part D).
+    Iterating over .items(), .keys(), or the dict directly returns the numeric fee keys
+    for backwards compatibility with Phase 1 tests.
+    Named strategies (e.g. 'twostage_naive', 'twostage_tuned', 'minvar', 'invvol')
+    are accessible directly via indexing, .get(), or 'in'.
+    """
+    def __iter__(self):
+        return iter([k for k in super().__iter__() if isinstance(k, (int, float))])
+
+    def items(self):
+        return [(k, self[k]) for k in self]
+
+    def keys(self):
+        return [k for k in super().keys() if isinstance(k, (int, float))]
+
+    def values(self):
+        return [self[k] for k in self]
+
+    def all_items(self):
+        return super().items()
+
+    def all_keys(self):
+        return super().keys()
+
+
 def load_artifacts(artifacts_dir: Union[str, Path] = "artifacts") -> Dict:
     """
     Load all precomputed artifacts from artifacts_dir without importing torch.
@@ -96,9 +124,10 @@ def load_artifacts(artifacts_dir: Union[str, Path] = "artifacts") -> Dict:
     asset_returns.index = asset_returns.index.strftime("%Y-%m-%d")
 
     fee_grid = meta.get("fee_grid_bps", [])
-    weights = {}
-    strategies = {}
+    weights = StrategyDict()
+    strategies = StrategyDict()
 
+    # 1. Load standard fee grid keys (int/float) so Phase 1 tests/callers receive {fee: df}
     for fee in fee_grid:
         w_path = path / f"weights_fee{fee}.csv"
         s_path = path / f"strategy_fee{fee}.csv"
@@ -110,6 +139,34 @@ def load_artifacts(artifacts_dir: Union[str, Path] = "artifacts") -> Dict:
             s_df = pd.read_csv(s_path, index_col=0, parse_dates=True)
             s_df.index = s_df.index.strftime("%Y-%m-%d")
             strategies[fee] = s_df
+
+    # 2. Discover any additional weights_*.csv and strategy_*.csv in artifacts_dir
+    # Exposing strategies and weights by name (string)
+    import glob
+    import re
+
+    w_files = sorted(glob.glob(str(path / "weights_*.csv")))
+    for wf in w_files:
+        base = Path(wf).name
+        m = re.match(r"^weights_(.+)\.csv$", base)
+        if m:
+            raw_key = m.group(1)
+            # Store by string name (e.g. 'twostage_naive', 'minvar', 'invvol', or 'fee5')
+            if raw_key not in weights and not (raw_key.startswith("fee") and raw_key[3:].isdigit()):
+                w_df = pd.read_csv(wf, index_col=0, parse_dates=True)
+                w_df.index = w_df.index.strftime("%Y-%m-%d")
+                weights[raw_key] = w_df
+
+    s_files = sorted(glob.glob(str(path / "strategy_*.csv")))
+    for sf in s_files:
+        base = Path(sf).name
+        m = re.match(r"^strategy_(.+)\.csv$", base)
+        if m:
+            raw_key = m.group(1)
+            if raw_key not in strategies and not (raw_key.startswith("fee") and raw_key[3:].isdigit()):
+                s_df = pd.read_csv(sf, index_col=0, parse_dates=True)
+                s_df.index = s_df.index.strftime("%Y-%m-%d")
+                strategies[raw_key] = s_df
 
     return {
         "meta": meta,
