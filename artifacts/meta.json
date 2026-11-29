@@ -33,11 +33,11 @@
     25,
     50
   ],
-  "cost_definition": "cost = fee_bps/10000 * L1 turnover per day, charged on traded notional",
+  "cost_definition": "cost = fee_bps/10000 * L1 drift-aware turnover per day, charged on traded notional",
   "return_type": "simple, daily",
   "data_source_note": "Alpaca daily OHLCV; raw prices not redistributed",
-  "generated_at": "2026-11-22T06:27:47.931247+00:00",
-  "git_commit_hash": "34263d72cc32e62467c5c6cb3e710ac4003375db",
+  "generated_at": "2026-11-22T07:18:43.287663+00:00",
+  "git_commit_hash": "d39f43117933ccb32bb18270c234462e848cc7e8",
   "torch_version": "2.10.0+cpu",
   "validation_scores": {
     "0": {
