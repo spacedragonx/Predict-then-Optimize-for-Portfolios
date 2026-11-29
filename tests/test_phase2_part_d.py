@@ -202,3 +202,75 @@ def test_artifacts_folder_size():
     total_bytes = sum(f.stat().st_size for f in ARTIFACTS_DIR.rglob("*") if f.is_file())
     total_mb = total_bytes / (1024 * 1024)
     assert total_mb < 5.0, f"Artifacts folder size ({total_mb:.2f} MB) exceeds 5 MB limit"
+
+
+# ── 8. Drift-Aware Cost Model Tests ────────────────────────────────────────────
+def test_drift_aware_equal_weight_turnover(loaded_artifacts):
+    """
+    1. Equal weight turnover is strictly > 0 and annual turnover > 1.0x due to price drift.
+    2. Matches a hand-computed 3-asset 2-day example.
+    3. Zero-return days give identical turnover between drift_aware=True and drift_aware=False.
+    """
+    r_df = loaded_artifacts["asset_returns"]
+    dates = r_df.index
+    tickers = r_df.columns
+    num_assets = len(tickers)
+
+    # Constant equal weight DataFrame
+    ew_w = pd.DataFrame(
+        np.full((len(dates), num_assets), 1.0 / num_assets),
+        index=dates,
+        columns=tickers,
+    )
+
+    rec_drift = app_data.recost(ew_w, r_df, fee_bps=5.0, drift_aware=True)
+    rec_nodrift = app_data.recost(ew_w, r_df, fee_bps=5.0, drift_aware=False)
+
+    # Without drift, constant target weights have 0 turnover
+    np.testing.assert_allclose(rec_nodrift["turnover"].values, 0.0)
+
+    # With drift, day 0 turnover vs w0=1/N is 0, subsequent days have drift turnover > 0
+    assert rec_drift["turnover"].iloc[0] == 0.0
+    assert (rec_drift["turnover"].iloc[1:] > 0).all()
+
+    ann_turnover = float(rec_drift["turnover"].mean() * 252)
+    assert ann_turnover > 1.0, f"Expected EW drift turnover > 1.0x, got {ann_turnover:.2f}x"
+
+    # Hand-computed 3-asset 2-day example
+    toy_dates = ["2025-01-02", "2025-01-03"]
+    toy_tickers = ["A", "B", "C"]
+    toy_w = pd.DataFrame(
+        [[1/3, 1/3, 1/3],
+         [1/3, 1/3, 1/3]],
+        index=toy_dates,
+        columns=toy_tickers,
+    )
+    toy_r = pd.DataFrame(
+        [[0.10, -0.05, 0.02],
+         [0.00,  0.01, -0.01]],
+        index=toy_dates,
+        columns=toy_tickers,
+    )
+    toy_rec = app_data.recost(toy_w, toy_r, fee_bps=5.0, drift_aware=True)
+    # Day 0: turnover is 0 (target equals initial equal weights)
+    # Day 1: R0 = 1/3*(0.10 - 0.05 + 0.02) = 0.02333333333333333
+    # w_held[0] = (1/3 * 1.10) / 1.0233333333333333 = 0.3583061889250814
+    # w_held[1] = (1/3 * 0.95) / 1.0233333333333333 = 0.3094462540716612
+    # w_held[2] = (1/3 * 1.02) / 1.0233333333333333 = 0.3322475570032573
+    # Turnover on day 1 = |1/3 - 0.3583...| + |1/3 - 0.3094...| + |1/3 - 0.3322...| ≈ 0.04994571118349628
+    expected_toy_t1 = abs(1/3 - 0.3583061889250814) + abs(1/3 - 0.3094462540716612) + abs(1/3 - 0.3322475570032573)
+    np.testing.assert_allclose(toy_rec["turnover"].iloc[0], 0.0, atol=1e-12)
+    np.testing.assert_allclose(toy_rec["turnover"].iloc[1], expected_toy_t1, atol=1e-12)
+
+    # Zero returns test: drift_aware and non-drift give identical turnover
+    zero_r = pd.DataFrame(
+        np.zeros_like(r_df.values),
+        index=dates,
+        columns=tickers,
+    )
+    # Test on arbitrary varying weights (e.g. minvar)
+    w_minvar = loaded_artifacts["weights"]["minvar"]
+    rec_z_drift = app_data.recost(w_minvar, zero_r, fee_bps=5.0, drift_aware=True)
+    rec_z_nodrift = app_data.recost(w_minvar, zero_r, fee_bps=5.0, drift_aware=False)
+    np.testing.assert_allclose(rec_z_drift["turnover"].values, rec_z_nodrift["turnover"].values, atol=1e-12)
+

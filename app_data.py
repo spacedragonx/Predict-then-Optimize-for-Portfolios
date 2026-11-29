@@ -16,6 +16,7 @@ def recost(
     asset_returns_df: pd.DataFrame,
     fee_bps: float,
     init_weights: Optional[Union[np.ndarray, pd.Series, List[float]]] = None,
+    drift_aware: bool = True,
 ) -> pd.DataFrame:
     """
     Re-cost a given strategy's daily weights against realized asset returns.
@@ -30,6 +31,11 @@ def recost(
         Transaction fee in basis points (e.g. 5.0 for 5 bps).
     init_weights : array-like, optional
         Weight vector before day 0. If None, defaults to equal weights (1/A).
+    drift_aware : bool, default True
+        If True, held weights at start of day t reflect market drift from the previous day's
+        position: w_held[t] = w[t-1] * (1 + r[t-1]) / (1 + sum(w[t-1] * r[t-1])).
+        Turnover at day t is sum |w[t] - w_held[t]|. Day 0 turnover is sum |w[0] - init_weights|.
+        If False, uses nominal target differences: sum |w[t] - w[t-1]|.
 
     Returns
     -------
@@ -46,14 +52,25 @@ def recost(
     r = asset_returns_df.loc[common_idx, weights_df.columns].to_numpy(dtype=np.float64)
 
     num_assets = w.shape[1]
+    T = len(w)
     if init_weights is None:
         w0 = np.full((1, num_assets), 1.0 / num_assets, dtype=np.float64)
     else:
         w0 = np.asarray(init_weights, dtype=np.float64).reshape(1, -1)
 
-    # w_prev: row 0 is init_weights, row t is w[t-1]
-    w_prev = np.vstack([w0, w[:-1]])
-    turnover = np.sum(np.abs(w - w_prev), axis=1)
+    if not drift_aware:
+        # w_prev: row 0 is init_weights, row t is w[t-1]
+        w_prev = np.vstack([w0, w[:-1]])
+        turnover = np.sum(np.abs(w - w_prev), axis=1)
+    else:
+        turnover = np.empty(T, dtype=np.float64)
+        turnover[0] = np.sum(np.abs(w[0] - w0[0]))
+        if T > 1:
+            prev_w = w[:-1]
+            prev_r = r[:-1]
+            port_ret = np.sum(prev_w * prev_r, axis=1, keepdims=True)
+            w_held = (prev_w * (1.0 + prev_r)) / (1.0 + port_ret)
+            turnover[1:] = np.sum(np.abs(w[1:] - w_held), axis=1)
 
     gross = np.sum(w * r, axis=1)
     cost_rate = float(fee_bps) / 10_000.0

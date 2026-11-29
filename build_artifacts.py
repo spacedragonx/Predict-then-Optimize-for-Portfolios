@@ -53,15 +53,29 @@ def recompute_strategy_from_weights(
     weights: np.ndarray,
     asset_returns: np.ndarray,
     fee_bps: float,
+    drift_aware: bool = True,
 ) -> dict:
     """
     Given (T, A) weights and (T, A) asset returns, compute gross, net, turnover.
     Initial weight before day 0 is equal-weight (1/A).
+    If drift_aware=True, turnover accounts for asset price drift from day t-1.
     """
     num_assets = weights.shape[1]
+    T = len(weights)
     init_weight = np.full((1, num_assets), 1.0 / num_assets, dtype=np.float64)
-    w_prev = np.vstack([init_weight, weights[:-1]])
-    turnover = np.sum(np.abs(weights - w_prev), axis=1)
+
+    if not drift_aware:
+        w_prev = np.vstack([init_weight, weights[:-1]])
+        turnover = np.sum(np.abs(weights - w_prev), axis=1)
+    else:
+        turnover = np.empty(T, dtype=np.float64)
+        turnover[0] = np.sum(np.abs(weights[0] - init_weight[0]))
+        if T > 1:
+            prev_w = weights[:-1]
+            prev_r = asset_returns[:-1]
+            port_ret = np.sum(prev_w * prev_r, axis=1, keepdims=True)
+            w_held = (prev_w * (1.0 + prev_r)) / (1.0 + port_ret)
+            turnover[1:] = np.sum(np.abs(weights[1:] - w_held), axis=1)
 
     gross = np.sum(weights * asset_returns, axis=1)
     cost_rate = float(fee_bps) / 10_000.0
@@ -449,7 +463,7 @@ def main():
         "epochs": args.epochs,
         "seeds": seeds,
         "fee_grid_bps": fee_grid,
-        "cost_definition": "cost = fee_bps/10000 * L1 turnover per day, charged on traded notional",
+        "cost_definition": "cost = fee_bps/10000 * L1 drift-aware turnover per day, charged on traded notional",
         "return_type": "simple, daily",
         "data_source_note": "Alpaca daily OHLCV; raw prices not redistributed",
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
